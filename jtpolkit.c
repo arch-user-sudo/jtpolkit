@@ -66,7 +66,7 @@
 #define DESIGN_W 470.0
 #define DESIGN_H 332.0
 
-#define FONT_FAMILY_DEFAULT "Liberation"
+#define FONT_FAMILY_DEFAULT "Monospace"
 /* Shared interface font, read from /etc/jt/fonts.conf (written by jtsettings). */
 static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
