@@ -9,6 +9,7 @@
  *   ./jtpolkit rainbow               cycle the accent (or --rainbow)
  *   ./jtpolkitctl accent '#378484'   change the accent while running
  *   ./jtpolkitctl rainbow [on|off|toggle]   cycle the accent
+ *   ./jtpolkitctl fonts              re-read /etc/jt/fonts.conf
  *   ./jtpolkitctl quit               unregister and exit
  *
  * Enter submits a password, Escape cancels.  Windows are server-side
@@ -49,6 +50,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -64,7 +66,9 @@
 #define DESIGN_W 470.0
 #define DESIGN_H 332.0
 
-#define FONT_FAMILY "Liberation"
+#define FONT_FAMILY_DEFAULT "Liberation"
+/* Shared interface font, read from /etc/jt/fonts.conf (written by jtsettings). */
+static char g_font_family[128] = FONT_FAMILY_DEFAULT;
 
 #define C_BG        0x030303
 #define C_BG_TOP    0x070708
@@ -363,7 +367,7 @@ static PangoFontDescription *font_get(double size, int weight)
             return g_fonts[i].fd;
 
     PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, FONT_FAMILY);
+    pango_font_description_set_family(fd, g_font_family);
     pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
     pango_font_description_set_weight(fd, (PangoWeight)weight);
 
@@ -379,6 +383,61 @@ static PangoFontDescription *font_get(double size, int weight)
         g_fonts[0].fd = fd;
     }
     return fd;
+}
+
+static void font_cache_clear(void)
+{
+    for (int i = 0; i < g_font_count; i++)
+        pango_font_description_free(g_fonts[i].fd);
+    g_font_count = 0;
+}
+
+/* Shared, world-writable interface font written by jtsettings. Accepts
+ * "font=", "font_family=" or a bare family name. Returns 1 when a family was
+ * found and applied. */
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+static int fonts_config_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f) return 0;
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t')) {
+            *--end = '\0';
+        }
+        if (!*s || *s == '#') continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = s;
+            value = eq + 1;
+            char *key_end = key + strlen(key);
+            while (key_end > key && (key_end[-1] == ' ' ||
+                                     key_end[-1] == '\t')) {
+                *--key_end = '\0';
+            }
+            while (*value == ' ' || *value == '\t') value++;
+        }
+        if (!*value) continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family")) {
+            snprintf(g_font_family, sizeof g_font_family, "%s", value);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 /* Explicit Pango font options override anything derived from the target
@@ -526,6 +585,7 @@ enum {
     IPC_ERROR,      /* daemon -> gui: error text */
     IPC_DONE,       /* daemon -> gui: auth finished */
     IPC_ACCENT,     /* daemon -> gui: new accent */
+    IPC_FONTS,      /* daemon -> gui: new interface font family */
     IPC_QUIT,       /* daemon -> gui: exit */
     IPC_PASSWORD,   /* gui -> daemon: password response */
     IPC_CANCEL,     /* gui -> daemon: user cancelled */
@@ -2345,6 +2405,16 @@ static void ctl_handle_line(char *line)
         return;
     }
 
+    if (!strcmp(line, "fonts")) {
+        /* The daemon holds the control socket; hand the new family to the
+         * GUI child (if any) so it can drop its cached descriptions. */
+        (void)fonts_config_load();
+        if (g_ipc >= 0)
+            ipc_send(g_ipc, IPC_FONTS, g_font_family);
+        ctl_ack_client();
+        return;
+    }
+
     if (!strncmp(line, "rainbow", 7) &&
         (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
         const char *arg = line + 7;
@@ -2797,6 +2867,14 @@ static void gui_handle_ipc(IpcMsg *msg, App *a)
         }
         break;
     }
+    case IPC_FONTS:
+        if (msg->payload[0] &&
+            strcmp(msg->payload, g_font_family) != 0) {
+            snprintf(g_font_family, sizeof g_font_family, "%s", msg->payload);
+            font_cache_clear();
+            a->dirty = 1;
+        }
+        break;
     case IPC_QUIT:
         a->quit = 1;
         break;
@@ -2855,6 +2933,7 @@ static int gui_main(void)
 {
     App a;
     memset(&a, 0, sizeof a);
+    (void)fonts_config_load();
     /* g_auth is inherited from the daemon via fork() with the action,
      * message, user and active state already set. */
     a.scale = 1;
@@ -3123,6 +3202,8 @@ static int daemon_main(void)
 
 int main(int argc, char **argv)
 {
+    (void)fonts_config_load();
+
     if (!accent_cli(&argc, argv))
         return 2;
 
@@ -3138,6 +3219,7 @@ int main(int argc, char **argv)
                "that request but leaves the daemon running.\n\n"
                "live accent: jtpolkitctl accent '#RRGGBB'\n"
                "live rainbow: jtpolkitctl rainbow [on|off|toggle]\n"
+               "live font: jtpolkitctl fonts\n"
                "quit daemon: jtpolkitctl quit\n"
                "requires a Wayland compositor supporting xdg-shell\n",
                argv[0]);
