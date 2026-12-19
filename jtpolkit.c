@@ -445,10 +445,14 @@ static int fonts_config_load(void)
 static void
 font_antialias_off(PangoLayout *layout)
 {
-    cairo_font_options_t *opts = cairo_font_options_create();
-    cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_NONE);
+    /* The options never change; Pango copies them into the context, so one
+     * cached instance is enough instead of create/destroy per layout. */
+    static cairo_font_options_t *opts;
+    if (!opts) {
+        opts = cairo_font_options_create();
+        cairo_font_options_set_antialias(opts, CAIRO_ANTIALIAS_NONE);
+    }
     pango_cairo_context_set_font_options(pango_layout_get_context(layout), opts);
-    cairo_font_options_destroy(opts);
 }
 
 static PangoLayout *layout_make(cairo_t *cr, const char *text,
@@ -477,14 +481,19 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
         return 0.0;
 
     PangoLayout *l = layout_make(cr, text, size, weight, spacing);
-    PangoRectangle logical;
-    pango_layout_get_pixel_extents(l, NULL, &logical);
 
-    double w = logical.width;
-    if (align == ALIGN_CENTER)
-        x -= w / 2.0;
-    else if (align == ALIGN_RIGHT)
-        x -= w;
+    /* Only centered/right-aligned text needs the width to place it; the
+     * left-aligned callers never use the returned width either. */
+    double w = 0.0;
+    if (align != ALIGN_LEFT) {
+        PangoRectangle logical;
+        pango_layout_get_pixel_extents(l, NULL, &logical);
+        w = logical.width;
+        if (align == ALIGN_CENTER)
+            x -= w / 2.0;
+        else if (align == ALIGN_RIGHT)
+            x -= w;
+    }
 
     cairo_move_to(cr, x, y);
     rgba(cr, hex, alpha);
@@ -514,11 +523,10 @@ static double text_wrap(cairo_t *cr, const char *text, double size, int weight,
         pango_cairo_show_layout_line(cr, line);
     }
 
-    PangoRectangle logical;
-    pango_layout_get_pixel_extents(l, NULL, &logical);
-    double h = logical.height;
+    /* The sole caller draws the lines and ignores the height, so skip the
+     * extra extents pass. */
     g_object_unref(l);
-    return h;
+    return 0.0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -738,7 +746,10 @@ static void bg_gradient_fill(cairo_surface_t *surf, int w, int h,
             px[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
         }
         uint32_t *row = (uint32_t *)(data + (size_t)y * (size_t)stride);
-        for (int x = 0; x < w; x++)
+        int x = 0;
+        for (; x + 8 <= w; x += 8)
+            memcpy(row + x, px, sizeof px);
+        for (; x < w; x++)
             row[x] = px[x & 7];
     }
     cairo_surface_mark_dirty(surf);
@@ -905,8 +916,8 @@ static void paint_header(cairo_t *cr)
 
     char sub[80];
     if (g_auth.action[0]) {
-        snprintf(sub, sizeof sub, "%s", g_auth.action);
-        if (strlen(sub) > 56) {
+        int sub_len = snprintf(sub, sizeof sub, "%s", g_auth.action);
+        if (sub_len > 56) {
             sub[53] = '.';
             sub[54] = '.';
             sub[55] = '.';
@@ -1664,10 +1675,8 @@ static int app_draw(App *a, double t)
     }
 
     cairo_t *cr = cairo_create(surf);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, R_(C_BG), G_(C_BG), B_(C_BG), 1.0);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    /* paint_content() starts by filling every target pixel through
+     * bg_gradient_fill(), so no preliminary solid paint is needed. */
     cairo_scale(cr, a->scale, a->scale);
 
     paint_content(cr, t);
