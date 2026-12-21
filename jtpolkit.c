@@ -455,21 +455,37 @@ font_antialias_off(PangoLayout *layout)
     pango_cairo_context_set_font_options(pango_layout_get_context(layout), opts);
 }
 
-static PangoLayout *layout_make(cairo_t *cr, const char *text,
-                                double size, int weight, double spacing)
+/* One layout per drawing helper is enough: pango_cairo_update_layout()
+ * re-targets it at the current cairo_t, so the layout (and its shaped
+ * runs) are reused across frames instead of building a fresh one each
+ * time.  Callers never unref the returned layout. */
+static PangoLayout *layout_get(cairo_t *cr, PangoLayout **cache)
 {
-    PangoLayout *l = pango_cairo_create_layout(cr);
+    if (!*cache)
+        *cache = pango_cairo_create_layout(cr);
+    else
+        pango_cairo_update_layout(cr, *cache);
+    return *cache;
+}
+
+static PangoLayout *layout_make(cairo_t *cr, PangoLayout **cache,
+                                const char *text, double size, int weight,
+                                double spacing)
+{
+    PangoLayout *l = layout_get(cr, cache);
     font_antialias_off(l);
     pango_layout_set_font_description(l, font_get(size, weight));
     pango_layout_set_text(l, text ? text : "", -1);
 
+    PangoAttrList *attrs = NULL;
     if (spacing > 0.0) {
-        PangoAttrList *attrs = pango_attr_list_new();
+        attrs = pango_attr_list_new();
         pango_attr_list_insert(attrs,
             pango_attr_letter_spacing_new((int)lround(spacing * PANGO_SCALE)));
-        pango_layout_set_attributes(l, attrs);
-        pango_attr_list_unref(attrs);
     }
+    pango_layout_set_attributes(l, attrs);
+    if (attrs)
+        pango_attr_list_unref(attrs);
     return l;
 }
 
@@ -477,10 +493,11 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
                         unsigned hex, double alpha, double x, double y,
                         int align, double spacing)
 {
+    static PangoLayout *cache;
     if (!text || !*text)
         return 0.0;
 
-    PangoLayout *l = layout_make(cr, text, size, weight, spacing);
+    PangoLayout *l = layout_make(cr, &cache, text, size, weight, spacing);
 
     /* Only centered/right-aligned text needs the width to place it; the
      * left-aligned callers never use the returned width either. */
@@ -498,7 +515,6 @@ static double text_draw(cairo_t *cr, const char *text, double size, int weight,
     cairo_move_to(cr, x, y);
     rgba(cr, hex, alpha);
     pango_cairo_show_layout(cr, l);
-    g_object_unref(l);
     return w;
 }
 
@@ -507,10 +523,11 @@ static double text_wrap(cairo_t *cr, const char *text, double size, int weight,
                         unsigned hex, double alpha, double x, double y,
                         double max_w, double leading, double spacing)
 {
+    static PangoLayout *cache;
     if (!text || !*text)
         return 0.0;
 
-    PangoLayout *l = layout_make(cr, text, size, weight, spacing);
+    PangoLayout *l = layout_make(cr, &cache, text, size, weight, spacing);
     pango_layout_set_width(l, (int)lround(max_w * PANGO_SCALE));
     pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
     pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
@@ -525,7 +542,6 @@ static double text_wrap(cairo_t *cr, const char *text, double size, int weight,
 
     /* The sole caller draws the lines and ignores the height, so skip the
      * extra extents pass. */
-    g_object_unref(l);
     return 0.0;
 }
 
@@ -756,8 +772,10 @@ static void bg_gradient_fill(cairo_surface_t *surf, int w, int h,
 }
 
 #define GLOW_SIZE 256
+#define GLOW_RADIUS 208.0
 
 static cairo_surface_t *g_glow;
+static cairo_surface_t *g_glow_scaled;   /* pre-scaled to the paint size */
 static unsigned g_glow_accent;
 
 /* Radial glow rendered pixel-by-pixel with the same Bayer dithering as
@@ -839,7 +857,31 @@ static void ambient_ensure(void)
         return;
     if (g_glow)
         cairo_surface_destroy(g_glow);
+    if (g_glow_scaled)
+        cairo_surface_destroy(g_glow_scaled);
+    g_glow_scaled = NULL;
     g_glow = glow_make(GLOW_SIZE, 18.0 / 232.0, accent_rgb, 0.28);
+
+    /* Pre-scale once: the per-frame blit then samples 1:1 instead of
+     * resampling the 256px source up to the paint size every frame. */
+    int size = (int)lround(2.0 * GLOW_RADIUS);
+    if (cairo_surface_status(g_glow) == CAIRO_STATUS_SUCCESS) {
+        g_glow_scaled = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                  size, size);
+        if (cairo_surface_status(g_glow_scaled) == CAIRO_STATUS_SUCCESS) {
+            cairo_t *sc = cairo_create(g_glow_scaled);
+            cairo_scale(sc, (double)size / GLOW_SIZE,
+                        (double)size / GLOW_SIZE);
+            cairo_set_source_surface(sc, g_glow, 0.0, 0.0);
+            cairo_pattern_set_filter(cairo_get_source(sc),
+                                     CAIRO_FILTER_BILINEAR);
+            cairo_paint(sc);
+            cairo_destroy(sc);
+        } else {
+            cairo_surface_destroy(g_glow_scaled);
+            g_glow_scaled = NULL;
+        }
+    }
     g_glow_accent = accent_rgb;
 }
 
@@ -848,7 +890,8 @@ static void paint_ambient(cairo_t *cr, double t)
     double breath = 0.5 + 0.5 * sin(t * 0.55);
     double alpha = 0.048 * (0.72 + 0.28 * breath);
     ambient_ensure();
-    glow_paint(cr, g_glow, DESIGN_W / 2.0, 112.0, 208.0, alpha);
+    glow_paint(cr, g_glow_scaled ? g_glow_scaled : g_glow,
+               DESIGN_W / 2.0, 112.0, GLOW_RADIUS, alpha);
 }
 
 static void paint_dust(cairo_t *cr, double t)
